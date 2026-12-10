@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.6)
+// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.7)
 // @namespace    http://tampermonkey.net/
-// @version      5.6
+// @version      5.7
 // @description  Умный автоотклик на hh.ru с поддержкой Gemini, Claude и Qwen.
 // @author       HH Auto-Apply Builder
 // @match        https://*.hh.ru/search/*
@@ -242,7 +242,7 @@
         });
     }
 
-    const SCRIPT_VERSION = '5.6';
+    const SCRIPT_VERSION = '5.7';
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -1347,7 +1347,7 @@ ${USER_PROFILE}
         }
     }
 
-    async function runScannerLifecycle() {
+    async function runScannerLifecycle(emptyRetries = 0) {
         if (!state.active) return;
         if (isDailyLimitReached()) {
             stopOnDailyLimit();
@@ -1356,7 +1356,14 @@ ${USER_PROFILE}
 
         const cards = document.querySelectorAll('[data-qa="vacancy-serp__vacancy"], [data-qa="serp-item"], .serp-item, .vacancy-card');
         if (cards.length === 0) {
-            setTimeout(() => { if (state.active) runScannerLifecycle(); }, 5000);
+            // На странице выдачи без карточек не ждем вечно: 30 секунд и остановка с понятной причиной
+            if (/\/search\//.test(location.pathname) && emptyRetries >= 6) {
+                addLog('info', 'Page Scan', 'Engine', '-', '⚠️ На странице нет карточек вакансий. Остановка.');
+                state.active = false;
+                saveState();
+                return;
+            }
+            setTimeout(() => { if (state.active) runScannerLifecycle(emptyRetries + 1); }, 5000);
             return;
         }
 
@@ -1438,7 +1445,28 @@ ${USER_PROFILE}
                 state.skipped++; saveState();
             }
         }
-        addLog('info', 'Page Scan', 'Engine', '-', 'Страница обработана.');
+        if (!state.active) return;
+        // Раньше на этом месте скрипт просто замирал: кнопка «PAUSE» горит, а откликов нет.
+        // Теперь переходим на следующую страницу выдачи, а если ее нет — честно останавливаемся.
+        const nextUrl = findNextPageUrl();
+        if (nextUrl) {
+            addLog('info', 'Page Scan', 'Engine', '-', 'Страница обработана. Перехожу на следующую страницу выдачи...');
+            setTimeout(() => { if (state.active) location.href = nextUrl; }, 3000);
+            return;
+        }
+        addLog('info', 'Page Scan', 'Engine', '-', '🏁 Вакансии в выдаче закончились. Остановка. Измените поиск или фильтры и нажмите START.');
+        state.active = false;
+        saveState();
+    }
+
+    function findNextPageUrl() {
+        let next = document.querySelector('a[data-qa="pager-next"]');
+        if (!next) {
+            next = Array.from(document.querySelectorAll('a[href*="page="]'))
+                .find(a => /^(дальше|далее|следующая)/i.test((a.textContent || '').trim()));
+        }
+        if (!next || !next.href || next.href === location.href) return null;
+        return next.href;
     }
 
     // Возвращает { letter, description }: описание пригодится для ответов на вопросы работодателя
