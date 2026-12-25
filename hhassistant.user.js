@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.7)
+// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.8)
 // @namespace    http://tampermonkey.net/
-// @version      5.7
+// @version      5.8
 // @description  Умный автоотклик на hh.ru с поддержкой Gemini, Claude и Qwen.
 // @author       HH Auto-Apply Builder
 // @match        https://*.hh.ru/search/*
@@ -196,7 +196,6 @@
     function updateResumeSelect() {
         const select = document.getElementById('hh-select-resume');
         if (!select) return;
-        const currentValue = select.value;
         select.innerHTML = '';
         RESUME_LIST.forEach((resume) => {
             const option = document.createElement('option');
@@ -205,7 +204,9 @@
             if (resume === CONFIG.selectedResumeTitle) option.selected = true;
             select.appendChild(option);
         });
-        if (RESUME_LIST.length > 0 && !RESUME_LIST.includes(currentValue)) {
+        // Раньше здесь сравнивалось значение еще пустого списка, и при каждой загрузке страницы
+        // выбранное резюме сбрасывалось на первое в списке. Сбрасываем, только если резюме удалено.
+        if (RESUME_LIST.length > 0 && !RESUME_LIST.includes(CONFIG.selectedResumeTitle)) {
             CONFIG.selectedResumeTitle = RESUME_LIST[0];
             GM_setValue('autoApplySelectedResume', CONFIG.selectedResumeTitle);
         }
@@ -242,7 +243,7 @@
         });
     }
 
-    const SCRIPT_VERSION = '5.7';
+    const SCRIPT_VERSION = '5.8';
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -1349,6 +1350,8 @@ ${USER_PROFILE}
 
     async function runScannerLifecycle(emptyRetries = 0) {
         if (!state.active) return;
+        if (!isSearchPage()) { returnToList(); return; }
+        GM_setValue(LIST_URL_KEY, location.href);
         if (isDailyLimitReached()) {
             stopOnDailyLimit();
             return;
@@ -1502,6 +1505,7 @@ ${USER_PROFILE}
             let attempt = 0;
             let hasConfirmedRegion = false;
             let hasSelectedResume = false;
+            let resumeResult = 'none';
             let hasClickedCoverLetterButton = false;
             let hasToggledLetter = false;
             let hasWrittenLetter = false;
@@ -1629,7 +1633,7 @@ ${USER_PROFILE}
                             } else {
                                 // Заполняем все, что можем, и ждем, пока пользователь проверит и отправит сам
                                 clearInterval(checkInterval);
-                                await selectResumeIn(modal);
+                                if (!hasSelectedResume) logResumeResult(await selectResumeIn(modal), jobTitle, companyName);
                                 const letterTextarea = await openAndFillLetter(modal, preparedLetter || fillTemplate(jobTitle, companyName), jobTitle, companyName);
                                 const questions = findQuestions(modal, letterTextarea);
                                 await answerQuestionsWithAI(questions, jobTitle, companyName, vacancyDescription);
@@ -1648,41 +1652,8 @@ ${USER_PROFILE}
                         }
 
                         if (!hasSelectedResume) {
-                            try {
-                                let selected = false;
-                                const nativeSelect = modal.querySelector('select');
-                                if (nativeSelect) {
-                                    for (let opt of nativeSelect.querySelectorAll('option')) {
-                                        if (opt.textContent && opt.textContent.toLowerCase().includes(CONFIG.selectedResumeTitle.toLowerCase())) {
-                                            nativeSelect.value = opt.value;
-                                            nativeSelect.dispatchEvent(new Event('change', { bubbles: true }));
-                                            selected = true; break;
-                                        }
-                                    }
-                                }
-                                if (!selected) {
-                                    const resumeItems = modal.querySelectorAll('[data-qa="resume-select-item"], label, .bloko-radio, [class*="resume-select"]');
-                                    for (let item of resumeItems) {
-                                        if (item.textContent && item.textContent.toLowerCase().includes(CONFIG.selectedResumeTitle.toLowerCase())) {
-                                            const input = item.querySelector('input[type="radio"], .bloko-radio__input');
-                                            if (input) input.click(); else item.click();
-                                            selected = true; break;
-                                        }
-                                    }
-                                }
-                                if (!selected) {
-                                    const blokoSelect = modal.querySelector('.bloko-select, [data-qa="resume-select-container"], div[class*="select"]');
-                                    if (blokoSelect) {
-                                        blokoSelect.click();
-                                        await new Promise(r => setTimeout(r, 400));
-                                        for (let item of document.querySelectorAll('.bloko-select-dropdown-item, [class*="select-dropdown"] div, .bloko-dropdown-placeholder, [data-qa*="resume"]')) {
-                                            if (item.textContent && item.textContent.toLowerCase().includes(CONFIG.selectedResumeTitle.toLowerCase())) {
-                                                item.click(); selected = true; break;
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (err) { console.error('Error selecting resume:', err); }
+                            resumeResult = await selectResumeIn(modal);
+                            logResumeResult(resumeResult, jobTitle, companyName);
                             hasSelectedResume = true;
                             return;
                         }
@@ -1761,6 +1732,20 @@ ${USER_PROFILE}
                                     }
                                 }
                             }
+                            if (submitBtn && resumeResult === 'mismatch') {
+                                // Не отправляем отклик с чужим резюме — пусть пользователь выберет сам
+                                clearInterval(checkInterval);
+                                highlightForReview(submitBtn, findResumeTrigger(modal));
+                                alertModal(`Не удалось выбрать резюме «${CONFIG.selectedResumeTitle}». Выберите его вручную и нажмите «Откликнуться».`);
+                                const waitClose = setInterval(() => {
+                                    if (!findActiveModal()) {
+                                        clearInterval(waitClose);
+                                        clearAlert();
+                                        resolve(true);
+                                    }
+                                }, 1000);
+                                return;
+                            }
                             if (submitBtn) {
                                 addLog('info', jobTitle, companyName, '-', ' Отправляю отклик...');
                                 submitBtn.click();
@@ -1805,6 +1790,41 @@ ${USER_PROFILE}
     const PENDING_RESPONSE_KEY = 'autoApplyPendingResponse';   // данные вакансии, переданные со страницы поиска
     const SUBMIT_PENDING_KEY = 'autoApplySubmitPending';        // отклик отправлен, ждем подтверждения на следующей странице
     const PROCESSED_IDS_KEY = 'autoApplyProcessedIds';
+    const AWAIT_USER_KEY = 'autoApplyAwaitUser';   // ждем, пока пользователь сам нажмет «Откликнуться»
+    const LIST_URL_KEY = 'autoApplyListUrl';       // список вакансий, по которому идет скрипт
+
+    function isSearchPage() {
+        return /^\/search\/vacancy/.test(location.pathname);
+    }
+
+    function getListUrl() {
+        return GM_getValue(LIST_URL_KEY, '') || '';
+    }
+
+    // Скрипт откликается только в списке, который задал пользователь. С любой другой страницы
+    // (вакансия, «похожие вакансии», результат отклика) — возвращаемся к этому списку.
+    function returnToList(url) {
+        const target = url || getListUrl();
+        if (target && target !== location.href) {
+            addLog('info', 'System', 'Engine', '-', '↩️ Возвращаюсь к списку вакансий...');
+            setTimeout(() => { if (state.active) location.href = target; }, 2000);
+            return;
+        }
+        addLog('info', 'System', 'Engine', '-', '⚠️ Список вакансий не задан. Откройте поиск hh.ru с нужными фильтрами и нажмите START.');
+        state.active = false;
+        saveState();
+    }
+
+    // Активен, но открыта не страница поиска и не страница отклика
+    function handleOtherPageWhileActive() {
+        const awaiting = readJsonValue(AWAIT_USER_KEY);
+        if (awaiting && Date.now() - awaiting.ts < 60 * 60000) {
+            // Мы ждали, пока пользователь отправит отклик, и он ушел со страницы отклика — значит, отправил
+            finalizeSubmittedResponse({ ...awaiting, byUser: true });
+            return;
+        }
+        returnToList();
+    }
 
     function isResponsePage() {
         return /\/applicant\/vacancy_response/.test(location.pathname);
@@ -1850,7 +1870,7 @@ ${USER_PROFILE}
 
     // React-поля не видят присваивания .value — используем нативный сеттер и события
     function setNativeValue(el, value) {
-        const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype;
         el.focus();
         Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
         el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1897,49 +1917,94 @@ ${USER_PROFILE}
         }
     }
 
+    function normText(t) {
+        return (t || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+    }
+
+    // Находит поле выбора резюме (выпадающий список hh.ru)
+    function findResumeTrigger(container) {
+        const candidates = Array.from(container.querySelectorAll(
+            '[data-qa="resume-select-container"], [data-qa*="resume"][role="button"], [data-qa*="resume"][aria-haspopup], [role="combobox"], [aria-haspopup="listbox"], [aria-haspopup="true"], .bloko-select'
+        )).filter(el => !isOwnUi(el) && isVisible(el) && normText(el.textContent).length < 200);
+        return candidates[0] || null;
+    }
+
+    // Самый «внутренний» видимый элемент, текст которого совпадает с названием резюме.
+    // Раньше брался первый попавшийся контейнер, содержащий нужный текст, — часто это была
+    // обертка всего списка, и клик в ее центр выбирал случайное резюме.
+    function findResumeOption(root, wanted) {
+        const nodes = root.querySelectorAll('[role="option"], [role="menuitem"], [role="radio"], [data-qa*="resume"], li, label, [class*="cell"], [class*="item"], [class*="option"]');
+        let best = null, bestLen = Infinity;
+        for (const el of nodes) {
+            if (isOwnUi(el) || !isVisible(el)) continue;
+            const t = normText(el.textContent);
+            if (!t.includes(wanted) || t.length > wanted.length + 120) continue;
+            if (t.length < bestLen) { best = el; bestLen = t.length; }
+        }
+        return best;
+    }
+
+    // Возвращает 'ok' — нужное резюме выбрано и проверено, 'none' — выбора резюме на форме нет
+    // (у пользователя одно резюме), 'mismatch' — выбрать нужное резюме не удалось.
     async function selectResumeIn(container) {
-        const wanted = (CONFIG.selectedResumeTitle || '').toLowerCase().trim();
-        if (!wanted) return false;
+        const wanted = normText(CONFIG.selectedResumeTitle);
+        if (!wanted) return 'none';
         try {
-            const nativeSelect = container.querySelector('select');
+            const nativeSelect = Array.from(container.querySelectorAll('select')).find(sel => !isOwnUi(sel));
             if (nativeSelect) {
-                for (const opt of nativeSelect.querySelectorAll('option')) {
-                    if ((opt.textContent || '').toLowerCase().includes(wanted)) {
-                        nativeSelect.value = opt.value;
-                        nativeSelect.dispatchEvent(new Event('change', { bubbles: true }));
-                        return true;
-                    }
+                const opt = Array.from(nativeSelect.options).find(o => normText(o.textContent).includes(wanted));
+                if (!opt) return 'mismatch';
+                if (nativeSelect.value !== opt.value) {
+                    setNativeValue(nativeSelect, opt.value);
                 }
+                return 'ok';
             }
-            const resumeItems = container.querySelectorAll('[data-qa="resume-select-item"], label, .bloko-radio, [class*="resume-select"]');
-            for (const item of resumeItems) {
-                if (isOwnUi(item)) continue;
-                if ((item.textContent || '').toLowerCase().includes(wanted)) {
-                    const input = item.querySelector('input[type="radio"], .bloko-radio__input');
-                    if (input) { if (!input.checked) input.click(); return true; }
-                    if (item.matches('[data-qa="resume-select-item"]')) { item.click(); return true; }
-                }
+
+            // Резюме списком радиокнопок
+            const radios = Array.from(container.querySelectorAll('input[type="radio"]')).filter(r => !isOwnUi(r) && /resume/i.test(`${r.name} ${r.getAttribute('data-qa') || ''} ${r.closest('[data-qa]') ? r.closest('[data-qa]').getAttribute('data-qa') : ''}`));
+            if (radios.length) {
+                const radio = radios.find(r => {
+                    const label = r.closest('label') || (r.id && container.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.parentElement;
+                    return normText(label && label.textContent).includes(wanted);
+                });
+                if (!radio) return 'mismatch';
+                if (!radio.checked) radio.click();
+                await sleep(300);
+                return radio.checked ? 'ok' : 'mismatch';
             }
-            // Выпадающий список: если нужное резюме уже выбрано — ничего не трогаем
-            const dropdown = Array.from(container.querySelectorAll('[data-qa="resume-select-container"], [data-qa*="resume"][role="button"], [role="combobox"], .bloko-select, div[class*="select"]'))
-                .find(el => !isOwnUi(el) && isVisible(el));
-            if (dropdown) {
-                if ((dropdown.textContent || '').toLowerCase().includes(wanted)) return true;
-                dropdown.click();
-                await sleep(500);
-                for (const item of document.querySelectorAll('[role="option"], [data-qa*="resume"], .bloko-select-dropdown-item, [class*="select-dropdown"] div, [class*="drop"] [class*="cell"]')) {
-                    if (isOwnUi(item)) continue;
-                    if ((item.textContent || '').toLowerCase().includes(wanted)) {
-                        item.click();
-                        return true;
-                    }
-                }
+
+            const trigger = findResumeTrigger(container);
+            if (!trigger) {
+                // Карточки резюме без выпадающего списка
+                const item = findResumeOption(container, wanted);
+                if (item && item.matches('[data-qa="resume-select-item"], [data-qa*="resume"]')) { item.click(); return 'ok'; }
+                return 'none';
+            }
+            if (normText(trigger.textContent).includes(wanted)) return 'ok'; // уже выбрано — ничего не трогаем
+
+            trigger.click();
+            await sleep(700);
+            const option = findResumeOption(document, wanted);
+            if (option && !trigger.contains(option)) {
+                const input = option.querySelector('input[type="radio"]');
+                (input || option).click();
+                await sleep(700);
+            } else {
                 document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                await sleep(300);
             }
+            // Проверяем, что в поле действительно стоит нужное резюме
+            const after = findResumeTrigger(container) || trigger;
+            return normText(after.textContent).includes(wanted) ? 'ok' : 'mismatch';
         } catch (err) {
             console.error('Error selecting resume:', err);
+            return 'mismatch';
         }
-        return false;
+    }
+
+    function logResumeResult(result, title, company) {
+        if (result === 'ok') addLog('info', title, company, '-', `📄 Резюме: ${CONFIG.selectedResumeTitle}`);
+        else if (result === 'mismatch') addLog('info', title, company, '-', `⚠️ Не удалось выбрать резюме «${CONFIG.selectedResumeTitle}». Проверьте, что название на панели совпадает с названием на hh.ru`);
     }
 
     function isLetterField(el) {
@@ -2131,11 +2196,15 @@ ${JSON.stringify(list, null, 2)}
         clearAlert();
         ensureToday();
         state.applied++; state.todayApplied++; saveState();
+        GM_setValue(AWAIT_USER_KEY, 'null');
         addLog('applied', info.title, info.company, '-', info.byUser ? '✅ Отклик отправлен (подтвержден вами)' : '✅ Отклик отправлен');
-        if (state.active && info.returnUrl && info.returnUrl !== location.href) {
-            addLog('info', 'System', 'Engine', '-', '↩️ Возвращаюсь к списку вакансий...');
-            setTimeout(() => { location.href = info.returnUrl; }, 2000);
+        if (!state.active) return;
+        const url = info.returnUrl || getListUrl();
+        if (isSearchPage() && (!url || url === location.href)) {
+            setTimeout(() => runScannerLifecycle(), 1500);
+            return;
         }
+        returnToList(url);
     }
 
     function pageShowsSuccess() {
@@ -2204,7 +2273,8 @@ ${JSON.stringify(list, null, 2)}
             return;
         }
 
-        await selectResumeIn(container);
+        const resumeResult = await selectResumeIn(container);
+        logResumeResult(resumeResult, title, company);
 
         // Письмо: берем подготовленное на странице поиска, иначе генерируем сейчас
         let letter = fromSearch && fromSearch.letter;
@@ -2217,12 +2287,21 @@ ${JSON.stringify(list, null, 2)}
         const letterTextarea = await openAndFillLetter(container, letter, title, company);
 
         const questions = findQuestions(container, letterTextarea);
-        const info = { vacancyId, title, company, returnUrl, byUser: false };
+        const info = { vacancyId, title, company, returnUrl: returnUrl || getListUrl(), byUser: false };
+        // React перерисовывает кнопку после вставки письма — берем актуальный элемент
+        const currentSubmit = () => findSubmitButton(container.isConnected ? container : document) || findSubmitButton(document) || submitBtn;
+
+        if (!questions.length && resumeResult === 'mismatch') {
+            highlightForReview(currentSubmit(), findResumeTrigger(container));
+            alertUser(`Не удалось выбрать резюме «${CONFIG.selectedResumeTitle}». Выберите его вручную и нажмите «Откликнуться».`, title, company);
+            waitForUserSubmit(info);
+            return;
+        }
 
         if (!questions.length) {
             addLog('info', title, company, '-', '✅ Вопросов нет — отправляю отклик');
             await sleep(1000);
-            submitBtn.click();
+            currentSubmit().click();
             await watchSubmitResult(info);
             return;
         }
@@ -2230,20 +2309,47 @@ ${JSON.stringify(list, null, 2)}
         if (CONFIG.questionsAction === 'skip') {
             addLog('skipped', title, company, '-', `⚠️ Пропуск: вопросы работодателя (${questions.length})`);
             state.skipped++; saveState();
-            if (returnUrl) setTimeout(() => { location.href = returnUrl; }, 1500);
+            returnToList(info.returnUrl);
             return;
         }
 
         await answerQuestionsWithAI(questions, title, company, description);
-        highlightForReview(submitBtn, questions[0].el || (questions[0].inputs && questions[0].inputs[0]));
-        alertUser(`Вопросы работодателя (${questions.length}) заполнены. Проверьте ответы и письмо, затем нажмите «Откликнуться».`, title, company);
+        highlightForReview(currentSubmit(), questions[0].el || (questions[0].inputs && questions[0].inputs[0]));
+        const resumeNote = resumeResult === 'mismatch' ? ` Резюме «${CONFIG.selectedResumeTitle}» выбрать не удалось — выберите вручную.` : '';
+        alertUser(`Вопросы работодателя (${questions.length}) заполнены. Проверьте ответы и письмо, затем нажмите «Откликнуться».${resumeNote}`, title, company);
+        waitForUserSubmit(info);
+    }
 
-        // Пользователь сам нажимает «Откликнуться» — ловим нажатие и ждем результата
-        const onSubmit = () => {
-            submitBtn.style.outline = '';
-            watchSubmitResult({ ...info, byUser: true });
+    // Пользователь сам нажимает «Откликнуться». Слушаем весь документ, а не одну кнопку:
+    // React часто перерисовывает кнопку, и обработчик на старом элементе молчал — скрипт
+    // не понимал, что отклик отправлен, и не возвращался к списку.
+    function waitForUserSubmit(info) {
+        const userInfo = { ...info, byUser: true };
+        GM_setValue(AWAIT_USER_KEY, JSON.stringify({ ...userInfo, ts: Date.now() }));
+        let watching = false;
+        let done = false;
+        const start = async () => {
+            if (watching || done) return;
+            watching = true;
+            await watchSubmitResult(userInfo);
+            if (!isResponsePage() || pageShowsSuccess() || !findSubmitButton(document)) done = true;
+            watching = false;
         };
-        submitBtn.addEventListener('click', onSubmit, { capture: true });
+        document.addEventListener('click', (e) => {
+            const btn = e.target.closest && e.target.closest('button, input[type="submit"], a, [role="button"]');
+            if (!btn || isOwnUi(btn)) return;
+            if (/откликнуться/i.test((btn.textContent || btn.value || '').trim())) start();
+        }, true);
+        document.addEventListener('submit', (e) => { if (!isOwnUi(e.target)) start(); }, true);
+        // Переход без перезагрузки или сообщение об успехе — даже если клик не поймали
+        const timer = setInterval(() => {
+            if (done) { clearInterval(timer); return; }
+            if (!watching && (!isResponsePage() || pageShowsSuccess())) {
+                clearInterval(timer);
+                done = true;
+                finalizeSubmittedResponse(userInfo);
+            }
+        }, 1000);
     }
 
     function exportLogsToCSV() {
@@ -2274,6 +2380,10 @@ ${JSON.stringify(list, null, 2)}
         if (state.active) {
             if (isResponsePage()) {
                 handleResponsePage();
+                return;
+            }
+            if (!isSearchPage()) {
+                handleOtherPageWhileActive();
                 return;
             }
             addLog('info', 'System', 'Engine', '-', 'Продолжаю автоотклик на новой странице...');
