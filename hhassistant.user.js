@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         HH.ru Auto-Apply Assistant (Multi-AI v6.0)
+// @name         HH.ru Auto-Apply Assistant (Multi-AI v6.1)
 // @namespace    http://tampermonkey.net/
-// @version      6.0
+// @version      6.1
 // @description  Умный автоотклик на hh.ru с поддержкой Gemini, Claude и Qwen.
 // @author       HH Auto-Apply Builder
 // @match        https://*.hh.ru/search/*
@@ -259,7 +259,7 @@
         });
     }
 
-    const SCRIPT_VERSION = '6.0';
+    const SCRIPT_VERSION = '6.1';
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -1117,6 +1117,7 @@ ${USER_PROFILE}
                 <div style="display: flex; flex-direction: column; gap: 4px;">
                     <div style="display: flex; justify-content: space-between; align-items: center;">
                         <strong style="color: #9ca3af;">Log</strong>
+                        <button id="hh-btn-diag" title="Сохранить разметку формы отклика и то, что распознал скрипт — пришлите файл разработчику" style="background: transparent; border: none; color: #fbbf24; cursor: pointer; text-decoration: underline; font-size: 11px;">🩺 Диагностика</button>
                         <button id="hh-btn-export" style="background: transparent; border: none; color: #60a5fa; cursor: pointer; text-decoration: underline; font-size: 11px;">Export CSV</button>
                     </div>
                     <div id="hh-log-console" style="background: #000; height: 110px; padding: 6px; border-radius: 6px; font-family: monospace; font-size: 10px; overflow-y: auto; border: 1px solid #374151; color: #34d399; line-height: 1.4;"></div>
@@ -1130,6 +1131,7 @@ ${USER_PROFILE}
         document.getElementById('hh-btn-toggle').addEventListener('click', toggleScriptState);
         document.getElementById('hh-btn-reset').addEventListener('click', resetScriptStats);
         document.getElementById('hh-btn-export').addEventListener('click', exportLogsToCSV);
+        document.getElementById('hh-btn-diag').addEventListener('click', exportDiagnostics);
         document.getElementById('hh-toggle-minimize').addEventListener('click', toggleMinimize);
         document.getElementById('hh-btn-dock').addEventListener('click', dockToOtherSide);
 
@@ -1985,9 +1987,24 @@ ${USER_PROFILE}
     }
 
     // Находит поле выбора резюме (выпадающий список hh.ru)
+    // Похожесть названий резюме по словам: hh.ru может слегка менять пунктуацию и регистр
+    function titleWords(t) {
+        return normText(t).replace(/[^a-zа-я0-9+#]+/gi, ' ').split(' ').filter(w => w.length > 1);
+    }
+
+    function resumeMatchScore(text, wanted) {
+        const a = titleWords(text), b = titleWords(wanted);
+        if (!a.length || !b.length) return 0;
+        if (normText(text).includes(normText(wanted))) return 1;
+        const setA = new Set(a);
+        const common = b.filter(w => setA.has(w)).length;
+        // доля слов нужного названия, найденных в тексте, со штрафом за лишние слова
+        return (common / b.length) * Math.min(1, (b.length + 3) / a.length);
+    }
+
     function looksLikeResumeTitle(text) {
         const t = normText(text);
-        return !!t && RESUME_LIST.some(r => { const n = normText(r); return n && (t.includes(n) || n.includes(t)); });
+        return !!t && RESUME_LIST.some(r => { const n = normText(r); return n && (t.includes(n) || n.includes(t) || resumeMatchScore(t, n) >= 0.75); });
     }
 
     function nearResumeLabel(el) {
@@ -2017,15 +2034,19 @@ ${USER_PROFILE}
     // обертка всего списка, и клик в ее центр выбирал случайное резюме.
     function findResumeOption(root, wanted) {
         const nodes = root.querySelectorAll('[role="option"], [role="menuitem"], [role="radio"], [data-qa*="resume"], li, label, [class*="cell"], [class*="item"], [class*="option"]');
-        let best = null, bestLen = Infinity;
+        let best = null, bestScore = 0, bestLen = Infinity;
         for (const el of nodes) {
             if (isOwnUi(el) || !isVisible(el)) continue;
             const t = normText(el.textContent);
-            if (!t.includes(wanted) || t.length > wanted.length + 120) continue;
-            if (t.length < bestLen) { best = el; bestLen = t.length; }
+            if (t.length > wanted.length + 160) continue;
+            const score = resumeMatchScore(t, wanted);
+            if (score < 0.75) continue;
+            if (score > bestScore || (score === bestScore && t.length < bestLen)) { best = el; bestScore = score; bestLen = t.length; }
         }
         return best;
     }
+
+    const isWantedResume = (text, wanted) => resumeMatchScore(text, wanted) >= 0.75;
 
     // Возвращает 'ok' — нужное резюме выбрано и проверено, 'none' — выбора резюме на форме нет
     // (у пользователя одно резюме), 'mismatch' — выбрать нужное резюме не удалось.
@@ -2034,9 +2055,9 @@ ${USER_PROFILE}
         if (!wanted) return 'none';
         try {
             const nativeSelect = Array.from(container.querySelectorAll('select')).find(sel => !isOwnUi(sel) &&
-                (/resume/i.test(`${sel.name} ${sel.getAttribute('data-qa') || ''}`) || Array.from(sel.options).some(o => looksLikeResumeTitle(o.textContent) || normText(o.textContent).includes(wanted))));
+                (/resume/i.test(`${sel.name} ${sel.getAttribute('data-qa') || ''}`) || Array.from(sel.options).some(o => looksLikeResumeTitle(o.textContent) || isWantedResume(o.textContent, wanted))));
             if (nativeSelect) {
-                const opt = Array.from(nativeSelect.options).find(o => normText(o.textContent).includes(wanted));
+                const opt = Array.from(nativeSelect.options).map(o => [o, resumeMatchScore(o.textContent, wanted)]).filter(x => x[1] >= 0.75).sort((x, y) => y[1] - x[1]).map(x => x[0])[0];
                 if (!opt) return 'mismatch';
                 if (nativeSelect.value !== opt.value) {
                     setNativeValue(nativeSelect, opt.value);
@@ -2048,10 +2069,9 @@ ${USER_PROFILE}
             const radios = Array.from(container.querySelectorAll('input[type="radio"]')).filter(r => !isOwnUi(r) &&
                 (/resume/i.test(`${r.name} ${r.getAttribute('data-qa') || ''} ${r.closest('[data-qa]') ? r.closest('[data-qa]').getAttribute('data-qa') : ''}`) || looksLikeResumeTitle(optionLabelFor(r))));
             if (radios.length) {
-                const radio = radios.find(r => {
-                    const label = r.closest('label') || (r.id && container.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.parentElement;
-                    return normText(label && label.textContent).includes(wanted);
-                });
+                const labelOf = (r) => r.closest('label') || (r.id && container.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.parentElement;
+                const radio = radios.map(r => [r, resumeMatchScore(labelOf(r) && labelOf(r).textContent, wanted)])
+                    .filter(x => x[1] >= 0.75).sort((x, y) => y[1] - x[1]).map(x => x[0])[0];
                 if (!radio) return 'mismatch';
                 if (!radio.checked) radio.click();
                 await sleep(300);
@@ -2065,7 +2085,7 @@ ${USER_PROFILE}
                 if (item && item.matches('[data-qa="resume-select-item"], [data-qa*="resume"]')) { item.click(); return 'ok'; }
                 return 'none';
             }
-            if (normText(trigger.textContent).includes(wanted)) return 'ok'; // уже выбрано — ничего не трогаем
+            if (isWantedResume(trigger.textContent, wanted)) return 'ok'; // уже выбрано — ничего не трогаем
 
             trigger.click();
             await sleep(700);
@@ -2080,7 +2100,7 @@ ${USER_PROFILE}
             }
             // Проверяем, что в поле действительно стоит нужное резюме
             const after = findResumeTrigger(container) || trigger;
-            return normText(after.textContent).includes(wanted) ? 'ok' : 'mismatch';
+            return isWantedResume(after.textContent, wanted) ? 'ok' : 'mismatch';
         } catch (err) {
             console.error('Error selecting resume:', err);
             return 'mismatch';
@@ -2141,18 +2161,51 @@ ${USER_PROFILE}
         return textarea;
     }
 
-    function questionTextFor(el) {
-        const block = el.closest('[data-qa="task-body"], [data-qa*="question"], fieldset');
-        const explicit = block && block.querySelector('[data-qa="task-question"], [data-qa*="question-text"], legend');
-        if (explicit && explicit.textContent.trim()) return explicit.textContent.replace(/\s+/g, ' ').trim();
-        let node = block || el.parentElement;
-        for (let i = 0; i < 6 && node && node !== document.body; i++, node = node.parentElement) {
-            const clone = node.cloneNode(true);
-            clone.querySelectorAll('label, textarea, input, select, button, [role="radio"], [role="checkbox"]').forEach(n => n.remove());
-            const text = (clone.textContent || '').replace(/\s+/g, ' ').trim();
-            if (text.length > 3 && text.length < 800) return text;
+    const cleanText = (t) => (t || '').replace(/\s+/g, ' ').trim();
+    const CONTROL_SELECTOR = 'input:not([type="hidden"]), textarea, select';
+
+    // Текст между предыдущим полем формы и этим полем — это и есть формулировка вопроса,
+    // как бы hh.ru ни сверстал форму.
+    function precedingText(el, limit = 1200) {
+        const parts = [];
+        let node = el;
+        for (let depth = 0; node && node !== document.body && depth < 12; depth++, node = node.parentElement) {
+            for (let sib = node.previousSibling; sib; sib = sib.previousSibling) {
+                if (sib.nodeType === Node.TEXT_NODE) { parts.unshift(sib.textContent); continue; }
+                if (sib.nodeType !== Node.ELEMENT_NODE || isOwnUi(sib) || /^(SCRIPT|STYLE|SVG)$/i.test(sib.tagName)) continue;
+                if (sib.matches(CONTROL_SELECTOR) || sib.querySelector(CONTROL_SELECTOR)) {
+                    return cleanText(parts.join(' ')).slice(-limit);
+                }
+                parts.unshift(sib.textContent || '');
+                if (cleanText(parts.join(' ')).length > limit) return cleanText(parts.join(' ')).slice(-limit);
+            }
         }
-        return '';
+        return cleanText(parts.join(' ')).slice(-limit);
+    }
+
+    function questionTextFor(el) {
+        // 1. Явная разметка
+        const block = el.closest('[data-qa="task-body"], [data-qa*="question"], [data-qa*="task"], fieldset');
+        const explicit = block && block.querySelector('[data-qa="task-question"], [data-qa*="question-text"], [data-qa*="task-description"], legend');
+        if (explicit && cleanText(explicit.textContent)) return cleanText(explicit.textContent);
+        // 2. aria-labelledby / подпись поля (для текстовых полей вопрос часто лежит в <label>)
+        const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+            .map(id => document.getElementById(id)).filter(Boolean).map(n => n.textContent).join(' ');
+        if (cleanText(labelledBy).length > 3) return cleanText(labelledBy);
+        if (el.type !== 'radio' && el.type !== 'checkbox') {
+            const label = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
+            if (label) {
+                const clone = label.cloneNode(true);
+                clone.querySelectorAll(CONTROL_SELECTOR).forEach(n => n.remove());
+                if (cleanText(clone.textContent).length > 3) return cleanText(clone.textContent);
+            }
+        }
+        // 3. Текст перед полем
+        const anchor = (el.type === 'radio' || el.type === 'checkbox') ? (el.closest('label') || el) : el;
+        const before = precedingText(anchor);
+        if (before.length > 3) return before;
+        // 4. aria-label как последний вариант (placeholder обычно «Ваш ответ» — бесполезен)
+        return cleanText(el.getAttribute('aria-label'));
     }
 
     function optionLabelFor(input) {
@@ -2187,7 +2240,7 @@ ${USER_PROFILE}
                 type: group.type,
                 inputs: group.inputs,
                 options: group.inputs.map(optionLabelFor),
-                question: questionTextFor(group.inputs[0].closest('[data-qa="task-body"], fieldset') || group.inputs[0].parentElement.parentElement || group.inputs[0])
+                question: questionTextFor(group.inputs[0])
             });
         }
         return questions.filter(q => q.question || q.type !== 'text');
@@ -2239,14 +2292,20 @@ ${USER_PROFILE}
             addLog('info', jobTitle, companyName, '-', '⚠️ Нет API ключа ИИ — ответьте на вопросы сами');
             return 0;
         }
+        questions.forEach((q, i) => addLog('info', jobTitle, companyName, '-', `❓ Вопрос ${i + 1}: ${q.question ? q.question.slice(0, 120) : '(текст не найден — заполните сами)'}${q.options ? ` [варианты: ${q.options.slice(0, 5).join(' / ').slice(0, 120)}]` : ''}`));
+        // Без формулировки вопроса ИИ может написать только отговорку — такие поля оставляем вам
         const list = questions.map((q, i) => ({
             id: i + 1,
             type: q.type,
-            question: q.question || '(текст вопроса не найден)',
+            question: q.question,
             ...(q.options ? { options: q.options } : {})
-        }));
+        })).filter(q => q.question);
+        if (!list.length) {
+            addLog('info', jobTitle, companyName, '-', '⚠️ Текст вопросов не распознан — заполните ответы сами и нажмите «🩺 Диагностика» на панели, чтобы прислать разработчику разметку формы');
+            return 0;
+        }
         const prompt = {
-            system: 'Вы помогаете соискателю заполнить анкету работодателя на hh.ru. Отвечаете от первого лица, кратко и по делу, только на основе фактов из профиля кандидата и его данных для анкет (зарплата, город, формат работы и т.п.). Связывайте ответ с требованиями вакансии, если это уместно. Если данных для ответа нет, дайте нейтральный честный ответ (например, «готов обсудить на собеседовании»), не выдумывайте факты, цифры и названия компаний.',
+            system: 'Вы помогаете опытному соискателю заполнить анкету работодателя на hh.ru. Отвечаете от первого лица, по существу каждого вопроса, опираясь на профиль кандидата, его данные для анкет и описание вакансии. На вопросы об опыте, подходах, инструментах, мотивации и кейсах всегда давайте содержательный ответ: конкретный пример или подход из профиля, связанный с задачами вакансии. Отговорки вроде «готов обсудить на собеседовании» запрещены, кроме случая, когда спрашивают личные данные (зарплата, дата выхода, адрес и т.п.), которых нет ни в профиле, ни в данных для анкет. Не выдумывайте компании, цифры и факты, которых нет в профиле.',
             user: `Вакансия: "${jobTitle}" в компании "${companyName}".
 
 <описание_вакансии>
@@ -2265,21 +2324,23 @@ ${CONFIG.questionsInfo || 'не заполнено'}
 ${JSON.stringify(list, null, 2)}
 </вопросы>
 
-Ответьте на каждый вопрос на языке вопроса. Для type "text" — текст ответа (1-4 предложения). Для type "single" — индекс одного варианта из options (с 0). Для type "multiple" — массив индексов подходящих вариантов.
+Ответьте на каждый вопрос на языке вопроса, по существу именно этого вопроса. Для type "text" — текст ответа (2-5 предложений, с конкретикой из профиля). Для type "single" — индекс одного варианта из options (с 0). Для type "multiple" — массив индексов подходящих вариантов.
 Верните ТОЛЬКО JSON без пояснений в формате:
 {"answers": [{"id": 1, "text": "..."}, {"id": 2, "choice": 0}, {"id": 3, "choices": [0, 2]}]}`
         };
 
         addLog('info', jobTitle, companyName, '-', `🤖 Отвечаю на вопросы работодателя (${questions.length}) через ${AI_PROVIDERS[CONFIG.aiProvider].name}...`);
         let parsed;
-        try {
-            const raw = await callAI(prompt);
-            const json = raw.substring(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
-            parsed = JSON.parse(json);
-        } catch (e) {
-            addLog('info', jobTitle, companyName, '-', `⚠️ ИИ не смог ответить на вопросы: ${e.message}`);
-            return 0;
+        for (let attempt = 1; attempt <= 2 && !parsed; attempt++) {
+            try {
+                const raw = await callAI(prompt);
+                const json = raw.substring(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
+                parsed = JSON.parse(json);
+            } catch (e) {
+                addLog('info', jobTitle, companyName, '-', `⚠️ ИИ не смог ответить на вопросы (попытка ${attempt}): ${e.message}`);
+            }
         }
+        if (!parsed) return 0;
 
         let filled = 0;
         for (const answer of (parsed.answers || [])) {
@@ -2392,7 +2453,14 @@ ${JSON.stringify(list, null, 2)}
             return;
         }
         const container = submitBtn.closest('form') || document.querySelector('main') || document.body;
-        await sleep(800); // даем React дорисовать форму
+        // Вопросы подгружаются не сразу: ждем, пока число полей формы перестанет меняться
+        let lastCount = -1;
+        for (let i = 0; i < 10; i++) {
+            await sleep(500);
+            const count = (document.querySelector('main') || document.body).querySelectorAll(CONTROL_SELECTOR).length;
+            if (count === lastCount) break;
+            lastCount = count;
+        }
 
         if (!title) {
             const heading = Array.from(document.querySelectorAll('a[href*="/vacancy/"]')).find(a => getVacancyId(a.href) === vacancyId && a.textContent.trim());
@@ -2514,6 +2582,50 @@ ${JSON.stringify(list, null, 2)}
         addLog('skipped', info.title, info.company, '-', reason);
         state.skipped++; saveState();
         if (state.active) returnToList(info.returnUrl);
+    }
+
+    // Снимок страницы отклика для разработчика: что видит скрипт и упрощенная разметка формы.
+    // Скрипты, стили, картинки и значения полей не сохраняются.
+    function exportDiagnostics() {
+        const root = document.querySelector('main') || document.body;
+        const lines = [];
+        lines.push(`HH Auto-Apply v${SCRIPT_VERSION} — диагностика`, `URL: ${location.pathname}${location.search}`, `Дата: ${new Date().toISOString()}`);
+        lines.push(`Резюме на панели: ${CONFIG.selectedResumeTitle}`, `Список резюме: ${RESUME_LIST.join(' | ')}`, '');
+        try {
+            const trigger = findResumeTrigger(root);
+            lines.push(`Поле выбора резюме: ${trigger ? `<${trigger.tagName.toLowerCase()} data-qa="${trigger.getAttribute('data-qa') || ''}" role="${trigger.getAttribute('role') || ''}"> «${cleanText(trigger.textContent).slice(0, 150)}»` : 'не найдено'}`);
+            const radios = Array.from(root.querySelectorAll('input[type="radio"]')).filter(r => !isOwnUi(r));
+            lines.push(`Радиокнопки (${radios.length}):`);
+            radios.slice(0, 40).forEach(r => lines.push(`  name="${r.name}" checked=${r.checked} «${optionLabelFor(r).slice(0, 120)}» score=${resumeMatchScore(optionLabelFor(r), CONFIG.selectedResumeTitle).toFixed(2)}`));
+            const submit = findSubmitButton(document);
+            const form = (submit && submit.closest('form')) || root;
+            const questions = findQuestions(form, null);
+            lines.push('', `Найдено вопросов: ${questions.length}`);
+            questions.forEach((q, i) => lines.push(`  ${i + 1}. [${q.type}] ${q.question || '(текст не найден)'}${q.options ? `\n     варианты: ${q.options.join(' / ')}` : ''}`));
+        } catch (e) {
+            lines.push(`Ошибка анализа: ${e.message}`);
+        }
+        const clone = root.cloneNode(true);
+        clone.querySelectorAll('#hh-auto-apply-panel, #hh-settings-modal, script, style, svg, img, picture, video, iframe, noscript').forEach(n => n.remove());
+        clone.querySelectorAll('*').forEach(n => {
+            for (const attr of Array.from(n.attributes)) {
+                const keep = /^(data-qa|role|name|type|id|for|aria-[a-z-]+|checked|selected|disabled|href|placeholder)$/.test(attr.name);
+                if (!keep) n.removeAttribute(attr.name);
+            }
+            if (n.tagName === 'TEXTAREA') n.textContent = '';
+            if (n.tagName === 'INPUT' && n.type !== 'radio' && n.type !== 'checkbox') n.removeAttribute('value');
+        });
+        let html = clone.innerHTML.replace(/\s{2,}/g, ' ').replace(/></g, '>\n<');
+        if (html.length > 150000) html = html.slice(0, 150000) + '\n... (обрезано)';
+        lines.push('', '==== Разметка страницы (упрощенная) ====', html);
+        const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = `hh_diagnostics_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`;
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 1000);
+        addLog('info', 'System', 'Diag', '-', '🩺 Файл диагностики сохранен в «Загрузки». Пришлите его разработчику.');
     }
 
     function exportLogsToCSV() {
