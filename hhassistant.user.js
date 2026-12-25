@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.9)
+// @name         HH.ru Auto-Apply Assistant (Multi-AI v6.0)
 // @namespace    http://tampermonkey.net/
-// @version      5.9
+// @version      6.0
 // @description  Умный автоотклик на hh.ru с поддержкой Gemini, Claude и Qwen.
 // @author       HH Auto-Apply Builder
 // @match        https://*.hh.ru/search/*
@@ -24,6 +24,13 @@
     'use strict';
 
     const DEFAULT_RESUMES = [
+        "Senior Project Manager / Delivery Manager (AI, ML, Highload, Digital Products)",
+        "Senior Project Manager PMP (AI, Digital Transformation)",
+        "Delivery manager, PMP - AI/ML, Computer Vision",
+        "Senior IT Project Manager (PMP)"
+    ];
+    // Список по умолчанию из прошлых версий: если пользователь его не менял, заменяем на новый
+    const OLD_DEFAULT_RESUMES = [
         "Senior Project Manager PMP (AI, Digital Transformation)",
         "Program Manager / Delivery Lead",
         "Senior IT Project Manager (PMP)",
@@ -37,6 +44,10 @@
 Опыт параллельного ведения масштабных программ, управление стейкхолдерами, повышение velocity команды на 20% после Scrum-трансформации. Свободный английский, паспорт ЕС, полная готовность к релокации.`);
 
     let RESUME_LIST = JSON.parse(GM_getValue('autoApplyResumeList', JSON.stringify(DEFAULT_RESUMES)));
+    if (JSON.stringify(RESUME_LIST) === JSON.stringify(OLD_DEFAULT_RESUMES)) {
+        RESUME_LIST = [...DEFAULT_RESUMES];
+        GM_setValue('autoApplyResumeList', JSON.stringify(RESUME_LIST));
+    }
 
     const AI_PROVIDERS = {
         gemini: {
@@ -248,7 +259,7 @@
         });
     }
 
-    const SCRIPT_VERSION = '5.9';
+    const SCRIPT_VERSION = '6.0';
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -1305,6 +1316,11 @@ ${USER_PROFILE}
         saveState();
         if (state.active) {
             addLog('info', 'System', 'Engine', '-', `Smart Auto-Apply v${SCRIPT_VERSION} started (ИИ: ${AI_PROVIDERS[CONFIG.aiProvider].name})`);
+            // Новый запуск идет с начала текущей выдачи. Раньше список обработанных вакансий жил вечно,
+            // и первые карточки молча пропускались — казалось, что скрипт начинает с середины.
+            // Вакансии, где отклик уже есть, hh.ru помечает сам — они пропустятся по кнопке «Вы откликнулись».
+            GM_setValue(PROCESSED_IDS_KEY, '[]');
+            if (isSearchPage()) GM_setValue(LIST_URL_KEY, location.href);
             runScannerLifecycle();
         } else {
             addLog('info', 'System', 'Engine', '-', 'Auto-Apply paused');
@@ -1397,6 +1413,8 @@ ${USER_PROFILE}
             return;
         }
 
+        let alreadyDone = 0;
+        let alreadyDoneLogged = false;
         for (let i = 0; i < cards.length; i++) {
             if (!state.active) return;
             // Лимит проверяем перед каждой вакансией, а не только при старте страницы
@@ -1410,7 +1428,11 @@ ${USER_PROFILE}
 
             // Вакансии, которые уже обрабатывали (например, до возврата со страницы отклика), пропускаем молча
             const cardLink = Array.from(card.querySelectorAll('a[href*="/vacancy/"]')).find(a => getVacancyId(a.href));
-            if (cardLink && getProcessedIds().includes(getVacancyId(cardLink.href))) continue;
+            if (cardLink && getProcessedIds().includes(getVacancyId(cardLink.href))) { alreadyDone++; continue; }
+            if (alreadyDone && !alreadyDoneLogged) {
+                alreadyDoneLogged = true;
+                addLog('info', 'Page Scan', 'Engine', '-', `⏩ Пропущено уже обработанных в этом запуске: ${alreadyDone}`);
+            }
 
             state.scanned++; saveState();
 
@@ -1963,11 +1985,31 @@ ${USER_PROFILE}
     }
 
     // Находит поле выбора резюме (выпадающий список hh.ru)
+    function looksLikeResumeTitle(text) {
+        const t = normText(text);
+        return !!t && RESUME_LIST.some(r => { const n = normText(r); return n && (t.includes(n) || n.includes(t)); });
+    }
+
+    function nearResumeLabel(el) {
+        let node = el;
+        for (let i = 0; i < 4 && node; i++, node = node.parentElement) {
+            if (/резюме|resume/.test(normText(node.getAttribute && (node.getAttribute('data-qa') || '')) + ' ' + normText(node.textContent).slice(0, 300))) return true;
+        }
+        return false;
+    }
+
+    // Находит поле выбора резюме (выпадающий список hh.ru), не путая его с меню шапки и вопросами
     function findResumeTrigger(container) {
         const candidates = Array.from(container.querySelectorAll(
             '[data-qa="resume-select-container"], [data-qa*="resume"][role="button"], [data-qa*="resume"][aria-haspopup], [role="combobox"], [aria-haspopup="listbox"], [aria-haspopup="true"], .bloko-select'
-        )).filter(el => !isOwnUi(el) && isVisible(el) && normText(el.textContent).length < 200);
-        return candidates[0] || null;
+        )).filter(el => !isOwnUi(el) && isVisible(el) && normText(el.textContent).length < 200 &&
+            !el.closest('header, nav, [data-qa*="header"], [data-qa*="navi"]'));
+        let best = null, bestScore = 0;
+        for (const el of candidates) {
+            const score = /resume/i.test(el.getAttribute('data-qa') || '') ? 3 : looksLikeResumeTitle(el.textContent) ? 2 : nearResumeLabel(el) ? 1 : 0;
+            if (score > bestScore) { best = el; bestScore = score; }
+        }
+        return best;
     }
 
     // Самый «внутренний» видимый элемент, текст которого совпадает с названием резюме.
@@ -1991,7 +2033,8 @@ ${USER_PROFILE}
         const wanted = normText(CONFIG.selectedResumeTitle);
         if (!wanted) return 'none';
         try {
-            const nativeSelect = Array.from(container.querySelectorAll('select')).find(sel => !isOwnUi(sel));
+            const nativeSelect = Array.from(container.querySelectorAll('select')).find(sel => !isOwnUi(sel) &&
+                (/resume/i.test(`${sel.name} ${sel.getAttribute('data-qa') || ''}`) || Array.from(sel.options).some(o => looksLikeResumeTitle(o.textContent) || normText(o.textContent).includes(wanted))));
             if (nativeSelect) {
                 const opt = Array.from(nativeSelect.options).find(o => normText(o.textContent).includes(wanted));
                 if (!opt) return 'mismatch';
@@ -2002,7 +2045,8 @@ ${USER_PROFILE}
             }
 
             // Резюме списком радиокнопок
-            const radios = Array.from(container.querySelectorAll('input[type="radio"]')).filter(r => !isOwnUi(r) && /resume/i.test(`${r.name} ${r.getAttribute('data-qa') || ''} ${r.closest('[data-qa]') ? r.closest('[data-qa]').getAttribute('data-qa') : ''}`));
+            const radios = Array.from(container.querySelectorAll('input[type="radio"]')).filter(r => !isOwnUi(r) &&
+                (/resume/i.test(`${r.name} ${r.getAttribute('data-qa') || ''} ${r.closest('[data-qa]') ? r.closest('[data-qa]').getAttribute('data-qa') : ''}`) || looksLikeResumeTitle(optionLabelFor(r))));
             if (radios.length) {
                 const radio = radios.find(r => {
                     const label = r.closest('label') || (r.id && container.querySelector(`label[for="${CSS.escape(r.id)}"]`)) || r.parentElement;
@@ -2136,6 +2180,9 @@ ${USER_PROFILE}
             groups.get(key).inputs.push(el);
         });
         for (const group of groups.values()) {
+            // Список резюме — не вопрос работодателя. Иначе ИИ «отвечал» на него и выбирал другое резюме.
+            const labels = group.inputs.map(optionLabelFor);
+            if (labels.some(looksLikeResumeTitle) || group.inputs.some(r => /resume/i.test(r.name || ''))) continue;
             questions.push({
                 type: group.type,
                 inputs: group.inputs,
@@ -2358,7 +2405,9 @@ ${JSON.stringify(list, null, 2)}
             return;
         }
 
-        const resumeResult = await selectResumeIn(container);
+        // Блок резюме на hh.ru часто стоит вне формы с вопросами — ищем по всей странице
+        const resumeScope = document.querySelector('main') || document.body;
+        let resumeResult = await selectResumeIn(resumeScope);
         logResumeResult(resumeResult, title, company);
 
         // Письмо: берем подготовленное на странице поиска, иначе генерируем сейчас
@@ -2400,6 +2449,8 @@ ${JSON.stringify(list, null, 2)}
 
         if (!description && providersWithKeys().length) description = await fetchVacancyDescription(`${location.origin}/vacancy/${vacancyId}`);
         const answered = await answerQuestionsWithAI(questions, title, company, description);
+        // Страховка: после ответов еще раз проверяем, что выбрано нужное резюме
+        if (resumeResult !== 'none') resumeResult = await selectResumeIn(resumeScope);
         highlightForReview(currentSubmit(), questions[0].el || (questions[0].inputs && questions[0].inputs[0]));
         const resumeNote = resumeResult === 'mismatch' ? ` Резюме «${CONFIG.selectedResumeTitle}» выбрать не удалось — выберите вручную.` : '';
         const qNote = answered > 0
