@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.8)
+// @name         HH.ru Auto-Apply Assistant (Multi-AI v5.9)
 // @namespace    http://tampermonkey.net/
-// @version      5.8
+// @version      5.9
 // @description  Умный автоотклик на hh.ru с поддержкой Gemini, Claude и Qwen.
 // @author       HH Auto-Apply Builder
 // @match        https://*.hh.ru/search/*
@@ -91,6 +91,11 @@
         qwenModel: GM_getValue('autoApplyQwenModel', AI_PROVIDERS.qwen.defaultModel),
         selectedResumeTitle: GM_getValue('autoApplySelectedResume', RESUME_LIST[0] || DEFAULT_RESUMES[0]),
         questionsAction: GM_getValue('autoApplyQuestionsAction', "notify"),
+        // Ждать ответов пользователя бесконечно (по умолчанию) или пропускать вакансию через N минут
+        questionsTimeoutOn: GM_getValue('autoApplyQuestionsTimeoutOn', false),
+        questionsTimeoutMin: GM_getValue('autoApplyQuestionsTimeoutMin', 4),
+        // Факты для анкет работодателей: зарплата, город, формат работы и т.п.
+        questionsInfo: GM_getValue('autoApplyQuestionsInfo', ''),
         autoConfirmRegion: GM_getValue('autoApplyAutoConfirmRegion', true),
         aiTemperature: GM_getValue('autoApplyAiTemperature', 0.7),
         aiMaxTokens: GM_getValue('autoApplyAiMaxTokens', 1000)
@@ -243,7 +248,7 @@
         });
     }
 
-    const SCRIPT_VERSION = '5.8';
+    const SCRIPT_VERSION = '5.9';
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -466,16 +471,7 @@ ${USER_PROFILE}
         addLog('info', jobTitle, companyName, '-', `🤖 ${providerInfo.icon} ${providerInfo.name} (${CONFIG[provider + 'Model']}), язык: ${prompt.lang}, описание: ${vacancyDescription ? vacancyDescription.length : 0} симв.`);
 
         try {
-            let result = null;
-            if (provider === 'gemini') {
-                result = await generateWithGemini(prompt);
-            } else if (provider === 'claude') {
-                result = await generateWithClaude(prompt);
-            } else if (provider === 'qwen') {
-                result = await generateWithQwen(prompt);
-            } else {
-                throw new Error(`Неизвестный провайдер: ${provider}`);
-            }
+            const result = await callAI(prompt);
 
             if (result && result.length >= 50) {
                 addLog('info', jobTitle, companyName, '-', `✅ Ответ ИИ: ${result.length} симв. «${result.substring(0, 120)}...»`);
@@ -485,7 +481,7 @@ ${USER_PROFILE}
             return null;
         } catch (e) {
             console.error(`${provider} generation failed:`, e);
-            addLog('info', 'System', 'AI', '-', `❌ Ошибка ${providerInfo.name}: ${e.message}`);
+            addLog('info', 'System', 'AI', '-', `❌ Ошибка ИИ: ${e.message}`);
             return null;
         }
     }
@@ -528,6 +524,11 @@ ${USER_PROFILE}
                             // Неверный ключ — нет смысла перебирать модели
                             if (response.status === 400 && /API key/i.test(response.responseText)) {
                                 reject(new Error('Неверный API ключ Gemini'));
+                                return;
+                            }
+                            // Регион не обслуживается — другие модели Gemini тоже не ответят
+                            if (/location is not supported/i.test(response.responseText)) {
+                                reject(new Error('User location is not supported'));
                                 return;
                             }
                             tryNextModel();
@@ -823,6 +824,12 @@ ${USER_PROFILE}
                     </div>
 
                     <div style="background: #111827; padding: 16px; border-radius: 8px; border: 1px solid #374151;">
+                        <label style="display: block; color: #fbbf24; font-weight: 600; margin-bottom: 8px; font-size: 14px;">❓ Данные для ответов на вопросы работодателя</label>
+                        <p style="color: #9ca3af; font-size: 12px; margin-bottom: 8px;">Работодатели часто спрашивают то, чего нет в профиле. Ответы ИИ берет отсюда и из профиля; чего здесь нет — не выдумывает.</p>
+                        <textarea id="hh-questions-info" placeholder="Зарплатные ожидания: от 350 000 ₽ на руки&#10;Город: Москва, готов к релокации&#10;Формат: гибрид или удаленно&#10;Готов выйти: через 2 недели&#10;Английский: B2/C1, свободное общение&#10;Гражданство: РФ, паспорт ЕС&#10;Команда: руководил командами до 40 человек&#10;Инструменты: Jira, Confluence, MS Project" style="width: 100%; min-height: 140px; background: #374151; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 6px; padding: 12px; font-family: inherit; font-size: 13px; resize: vertical; box-sizing: border-box;">${escapeHtml(CONFIG.questionsInfo)}</textarea>
+                    </div>
+
+                    <div style="background: #111827; padding: 16px; border-radius: 8px; border: 1px solid #374151;">
                         <label style="display: block; color: #34d399; font-weight: 600; margin-bottom: 8px; font-size: 14px;">📝 Шаблон сопроводительного письма (резервный)</label>
                         <p style="color: #9ca3af; font-size: 12px; margin-bottom: 8px;">Используется когда ИИ недоступен. Плейсхолдеры: {vacancy_title}, {company_name}</p>
                         <textarea id="hh-cover-letter-template" style="width: 100%; min-height: 120px; background: #374151; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 6px; padding: 12px; font-family: inherit; font-size: 13px; resize: vertical; box-sizing: border-box;">${escapeHtml(CONFIG.coverLetterTemplate)}</textarea>
@@ -916,6 +923,9 @@ ${USER_PROFILE}
         document.getElementById('hh-save-settings').addEventListener('click', () => {
             USER_PROFILE = document.getElementById('hh-user-profile').value;
             GM_setValue('autoApplyUserProfile', USER_PROFILE);
+
+            CONFIG.questionsInfo = document.getElementById('hh-questions-info').value;
+            GM_setValue('autoApplyQuestionsInfo', CONFIG.questionsInfo);
 
             CONFIG.coverLetterTemplate = document.getElementById('hh-cover-letter-template').value;
             GM_setValue('autoApplyCoverLetterTemplate', CONFIG.coverLetterTemplate);
@@ -1073,6 +1083,13 @@ ${USER_PROFILE}
                         <option value="notify" ${CONFIG.questionsAction === 'notify' ? 'selected' : ''}>Заполнить ответы ИИ и ждать моей проверки (звук)</option>
                         <option value="skip" ${CONFIG.questionsAction === 'skip' ? 'selected' : ''}>Пропускать такие вакансии</option>
                     </select>
+                    <label style="display: flex; align-items: center; gap: 6px; color: #d1d5db; cursor: pointer; margin-top: 2px;">
+                        <input type="checkbox" id="hh-check-q-timeout" ${CONFIG.questionsTimeoutOn ? 'checked' : ''} style="cursor: pointer;" />
+                        Пропускать, если я не ответил за
+                        <input type="number" id="hh-input-q-timeout" min="1" max="120" value="${CONFIG.questionsTimeoutMin}" style="width: 42px; background: #374151; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 4px; padding: 2px 4px;" />
+                        мин
+                    </label>
+                    <div style="color: #9ca3af;">Без галочки скрипт ждет, пока вы сами не нажмете «Откликнуться».</div>
                 </div>
 
                 <div style="background: #1f2937; padding: 10px; border-radius: 8px; font-size: 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
@@ -1147,6 +1164,16 @@ ${USER_PROFILE}
         document.getElementById('hh-select-questions').addEventListener('change', (e) => {
             CONFIG.questionsAction = e.target.value;
             GM_setValue('autoApplyQuestionsAction', e.target.value);
+        });
+        document.getElementById('hh-check-q-timeout').addEventListener('change', (e) => {
+            CONFIG.questionsTimeoutOn = e.target.checked;
+            GM_setValue('autoApplyQuestionsTimeoutOn', CONFIG.questionsTimeoutOn);
+        });
+        document.getElementById('hh-input-q-timeout').addEventListener('change', (e) => {
+            const v = Math.min(120, Math.max(1, parseInt(e.target.value, 10) || 4));
+            e.target.value = v;
+            CONFIG.questionsTimeoutMin = v;
+            GM_setValue('autoApplyQuestionsTimeoutMin', v);
         });
 
         document.getElementById('hh-check-region').addEventListener('change', (e) => {
@@ -1636,10 +1663,24 @@ ${USER_PROFILE}
                                 if (!hasSelectedResume) logResumeResult(await selectResumeIn(modal), jobTitle, companyName);
                                 const letterTextarea = await openAndFillLetter(modal, preparedLetter || fillTemplate(jobTitle, companyName), jobTitle, companyName);
                                 const questions = findQuestions(modal, letterTextarea);
-                                await answerQuestionsWithAI(questions, jobTitle, companyName, vacancyDescription);
+                                const answered = await answerQuestionsWithAI(questions, jobTitle, companyName, vacancyDescription);
                                 highlightForReview(findSubmitButton(modal), questions[0] && (questions[0].el || questions[0].inputs[0]));
-                                alertModal('Вопросы работодателя заполнены ИИ. Проверьте ответы и письмо, затем нажмите «Откликнуться».');
+                                alertModal(answered > 0
+                                    ? `Вопросы работодателя: ИИ заполнил ${answered} из ${questions.length}. Проверьте ответы и письмо, затем нажмите «Откликнуться».`
+                                    : `Вопросы работодателя (${questions.length}): ИИ не ответил — заполните сами и нажмите «Откликнуться».`);
+                                const waitStart = Date.now();
                                 const modalCheck = setInterval(() => {
+                                    if (CONFIG.questionsTimeoutOn && findActiveModal() && Date.now() - waitStart >= CONFIG.questionsTimeoutMin * 60000) {
+                                        clearInterval(modalCheck);
+                                        const m = findActiveModal();
+                                        const closeBtn = m && m.querySelector('[data-qa="modal-close"], [class*="close"], .bloko-modal-close-button');
+                                        if (closeBtn) closeBtn.click();
+                                        clearAlert();
+                                        addLog('skipped', jobTitle, companyName, '-', `⏭️ Пропуск: нет ответа ${CONFIG.questionsTimeoutMin} мин`);
+                                        state.skipped++; saveState();
+                                        setTimeout(() => resolve(false), 1000);
+                                        return;
+                                    }
                                     if (!findActiveModal()) {
                                         clearInterval(modalCheck);
                                         clearAlert();
@@ -2105,17 +2146,49 @@ ${USER_PROFILE}
         return questions.filter(q => q.question || q.type !== 'text');
     }
 
-    function callAI(prompt) {
-        if (CONFIG.aiProvider === 'gemini') return generateWithGemini(prompt);
-        if (CONFIG.aiProvider === 'claude') return generateWithClaude(prompt);
-        if (CONFIG.aiProvider === 'qwen') return generateWithQwen(prompt);
-        return Promise.reject(new Error(`Неизвестный провайдер: ${CONFIG.aiProvider}`));
+    function callProvider(provider, prompt) {
+        if (provider === 'gemini') return generateWithGemini(prompt);
+        if (provider === 'claude') return generateWithClaude(prompt);
+        if (provider === 'qwen') return generateWithQwen(prompt);
+        return Promise.reject(new Error(`Неизвестный провайдер: ${provider}`));
+    }
+
+    // Сначала выбранный провайдер, затем остальные, для которых указан ключ
+    function providersWithKeys() {
+        return [CONFIG.aiProvider, ...Object.keys(AI_PROVIDERS).filter(p => p !== CONFIG.aiProvider)]
+            .filter(p => CONFIG[p + 'ApiKey']);
+    }
+
+    function explainAiError(provider, message) {
+        if (/location is not supported|unsupported_country|not available in your country|region/i.test(message)) {
+            return `${AI_PROVIDERS[provider].name} недоступен в вашем регионе. Выберите в настройках другой ИИ (Claude или Qwen) или включите VPN.`;
+        }
+        return `${AI_PROVIDERS[provider].name}: ${message}`;
+    }
+
+    async function callAI(prompt) {
+        const providers = providersWithKeys();
+        if (!providers.length) throw new Error('Не указан ни один API-ключ ИИ');
+        const errors = [];
+        for (const provider of providers) {
+            try {
+                const result = await callProvider(provider, prompt);
+                if (result) {
+                    if (provider !== CONFIG.aiProvider) addLog('info', 'System', 'AI', '-', `↪️ Ответ получен через запасной ИИ: ${AI_PROVIDERS[provider].name}`);
+                    return result;
+                }
+                errors.push(`${AI_PROVIDERS[provider].name}: пустой ответ`);
+            } catch (e) {
+                errors.push(explainAiError(provider, e.message));
+            }
+        }
+        throw new Error(errors.join(' | '));
     }
 
     // Отвечает на вопросы работодателя через ИИ. Возвращает число заполненных вопросов.
     async function answerQuestionsWithAI(questions, jobTitle, companyName, description) {
         if (!questions.length) return 0;
-        if (!CONFIG[CONFIG.aiProvider + 'ApiKey']) {
+        if (!providersWithKeys().length) {
             addLog('info', jobTitle, companyName, '-', '⚠️ Нет API ключа ИИ — ответьте на вопросы сами');
             return 0;
         }
@@ -2126,7 +2199,7 @@ ${USER_PROFILE}
             ...(q.options ? { options: q.options } : {})
         }));
         const prompt = {
-            system: 'Вы помогаете соискателю заполнить анкету работодателя на hh.ru. Отвечаете от первого лица, кратко и по делу, только на основе фактов из профиля кандидата. Если в профиле нет данных для ответа, дайте нейтральный честный ответ (например, «готов обсудить на собеседовании»), не выдумывайте факты.',
+            system: 'Вы помогаете соискателю заполнить анкету работодателя на hh.ru. Отвечаете от первого лица, кратко и по делу, только на основе фактов из профиля кандидата и его данных для анкет (зарплата, город, формат работы и т.п.). Связывайте ответ с требованиями вакансии, если это уместно. Если данных для ответа нет, дайте нейтральный честный ответ (например, «готов обсудить на собеседовании»), не выдумывайте факты, цифры и названия компаний.',
             user: `Вакансия: "${jobTitle}" в компании "${companyName}".
 
 <описание_вакансии>
@@ -2136,6 +2209,10 @@ ${(description || 'нет описания').substring(0, 6000)}
 <мой_профиль>
 ${USER_PROFILE}
 </мой_профиль>
+
+<мои_данные_для_анкет>
+${CONFIG.questionsInfo || 'не заполнено'}
+</мои_данные_для_анкет>
 
 <вопросы>
 ${JSON.stringify(list, null, 2)}
@@ -2207,8 +2284,16 @@ ${JSON.stringify(list, null, 2)}
         returnToList(url);
     }
 
+    // Текст страницы БЕЗ нашей панели. Раньше учитывался и лог панели: после первой строки
+    // «✅ Отклик отправлен» каждая следующая форма считалась отправленной через секунду.
+    function pageTextWithoutOwnUi() {
+        return Array.from(document.body.children)
+            .filter(el => !isOwnUi(el) && el.tagName !== 'SCRIPT' && el.tagName !== 'STYLE')
+            .map(el => el.textContent || '').join(' ');
+    }
+
     function pageShowsSuccess() {
-        const text = (document.body.textContent || '').toLowerCase();
+        const text = pageTextWithoutOwnUi().toLowerCase();
         return text.includes('отклик отправлен') || text.includes('резюме доставлено') || text.includes('вы откликнулись');
     }
 
@@ -2313,10 +2398,14 @@ ${JSON.stringify(list, null, 2)}
             return;
         }
 
-        await answerQuestionsWithAI(questions, title, company, description);
+        if (!description && providersWithKeys().length) description = await fetchVacancyDescription(`${location.origin}/vacancy/${vacancyId}`);
+        const answered = await answerQuestionsWithAI(questions, title, company, description);
         highlightForReview(currentSubmit(), questions[0].el || (questions[0].inputs && questions[0].inputs[0]));
         const resumeNote = resumeResult === 'mismatch' ? ` Резюме «${CONFIG.selectedResumeTitle}» выбрать не удалось — выберите вручную.` : '';
-        alertUser(`Вопросы работодателя (${questions.length}) заполнены. Проверьте ответы и письмо, затем нажмите «Откликнуться».${resumeNote}`, title, company);
+        const qNote = answered > 0
+            ? `Вопросы работодателя: ИИ заполнил ${answered} из ${questions.length}. Проверьте ответы и письмо, затем нажмите «Откликнуться».`
+            : `Вопросы работодателя (${questions.length}): ИИ не ответил — заполните сами и нажмите «Откликнуться».`;
+        alertUser(qNote + resumeNote, title, company);
         waitForUserSubmit(info);
     }
 
@@ -2342,14 +2431,38 @@ ${JSON.stringify(list, null, 2)}
         }, true);
         document.addEventListener('submit', (e) => { if (!isOwnUi(e.target)) start(); }, true);
         // Переход без перезагрузки или сообщение об успехе — даже если клик не поймали
+        const startedAt = Date.now();
+        let reminders = 0;
         const timer = setInterval(() => {
             if (done) { clearInterval(timer); return; }
-            if (!watching && (!isResponsePage() || pageShowsSuccess())) {
+            if (watching) return;
+            if (!isResponsePage() || (pageShowsSuccess() && !findSubmitButton(document))) {
                 clearInterval(timer);
                 done = true;
                 finalizeSubmittedResponse(userInfo);
+                return;
+            }
+            const waitedMin = (Date.now() - startedAt) / 60000;
+            if (CONFIG.questionsTimeoutOn && waitedMin >= CONFIG.questionsTimeoutMin) {
+                clearInterval(timer);
+                done = true;
+                skipAwaitedResponse(userInfo, `⏭️ Пропуск: нет ответа ${CONFIG.questionsTimeoutMin} мин`);
+                return;
+            }
+            // Напоминаем звуком раз в 2 минуты (не больше 5 раз), пока ждем
+            if (waitedMin >= (reminders + 1) * 2 && reminders < 5) {
+                reminders++;
+                playAlertSound();
             }
         }, 1000);
+    }
+
+    function skipAwaitedResponse(info, reason) {
+        GM_setValue(AWAIT_USER_KEY, 'null');
+        clearAlert();
+        addLog('skipped', info.title, info.company, '-', reason);
+        state.skipped++; saveState();
+        if (state.active) returnToList(info.returnUrl);
     }
 
     function exportLogsToCSV() {
